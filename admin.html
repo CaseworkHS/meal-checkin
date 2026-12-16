@@ -525,6 +525,7 @@ body{font-family:Arial,sans-serif;background:#f5f5f3;padding:16px;}
 .psheet-note { background: #f9f9f7; border: 0.5pt solid #ddd; border-radius: 2mm; padding: 2.5mm 4mm; margin-bottom: 4mm; font-size: 6.5pt; color: #555; font-family: Arial, sans-serif; line-height: 1.7; }
 </style>
 
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script>
 var currentCardType = 'walkin';
 
@@ -1173,6 +1174,7 @@ var repDigitalRows  = [];
 var repPaperCoupons = [];   // [{name, fin, date, type, event}]
 var repStartCache   = '';
 var repEndCache     = '';
+var repLastEntries  = [];   // all meals (digital + paper) in the last generated report
 
 function repInitDates(){
   var anchor = document.getElementById('rep-week-anchor');
@@ -1397,6 +1399,8 @@ async function repGenerate(){
       return;
     }
 
+    repLastEntries = allEntries.slice();
+
     // Group by worker key (name+fin) across all entry types
     var byWorker = {};
     allEntries.forEach(function(e){
@@ -1522,7 +1526,15 @@ async function repGenerate(){
     out.push('<div class="panel">');
     out.push('<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">');
     out.push('<h3 style="margin:0;">Report preview &mdash; ' + grandTotal + ' meals total</h3>');
-    out.push('<button class="btn primary" style="width:auto;padding:8px 20px;" onclick="repPrint()">&#128438; Print / Save as PDF</button>');
+    out.push('<div style="display:flex;gap:8px;flex-wrap:wrap;">');
+    out.push('<button class="btn primary" style="width:auto;padding:8px 20px;margin-top:0;" onclick="repPrint()">&#128438; Print / Save as PDF</button>');
+    out.push('<button class="btn green" style="width:auto;padding:8px 20px;" onclick="repExportExcel()">&#128202; Download Excel</button>');
+    out.push('</div>');
+    out.push('</div>');
+    out.push('<div style="background:#f8f8f6;border:1px solid #eee;border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:11px;color:#555;">');
+    out.push('<div style="font-weight:600;margin-bottom:6px;">Excel export: values for the Zoho Subsidy Tracking import</div>');
+    out.push('<label style="margin-top:0;">Location (Food Programme), exactly as in Zoho</label>');
+    out.push('<input id="rep-zoho-loc" type="text" placeholder="e.g. as shown in the Zoho dropdown" value="' + (function(){ try{ return (localStorage.getItem('rep_zoho_loc')||'').replace(/"/g,'&quot;'); }catch(e){ return ''; } })() + '">');
     out.push('</div>');
     out.push('<div style="border:1px solid #eee;border-radius:8px;padding:16px;overflow-x:auto;">' + reportHtml + '</div>');
     out.push('</div>');
@@ -1534,6 +1546,67 @@ async function repGenerate(){
   }catch(e){
     alert('Error generating report: ' + e.message);
   }
+}
+
+function repExportExcel(){
+  if(typeof XLSX === 'undefined'){ alert('Excel library did not load. Check the internet connection and refresh the page.'); return; }
+  if(!repLastEntries.length){ alert('Generate the report first.'); return; }
+
+  var loc = (document.getElementById('rep-zoho-loc').value||'').trim();
+  try{ localStorage.setItem('rep_zoho_loc', loc); }catch(e){}
+  if(!loc && !confirm('Location (Food Programme) is empty. The Zoho import needs it. Download anyway?')) return;
+
+  var MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  function zDate(ds){ var p=String(ds).slice(0,10).split('-'); return p[2] + '-' + MON[parseInt(p[1],10)-1] + '-' + p[0]; }
+  var TYPE_LABEL = {digital:'Digital', walkin:'Walk-in', event:'Event'};
+  var AMOUNT = 5.00;
+
+  var entries = repLastEntries.slice().sort(function(a,b){
+    var da=String(a.date).slice(0,10), db=String(b.date).slice(0,10);
+    if(da!==db) return da<db?-1:1;
+    return (a.name||'').toLowerCase()<(b.name||'').toLowerCase()?-1:1;
+  });
+
+  // Sheet 1: one row per meal, in the order of the Zoho Distribution form
+  var rows = [['Name','FIN No.','Subsidy Type','Location (Food Programme)','Amount of Assistance','Date of Disbursement','Source','Event / Remarks']];
+  entries.forEach(function(e){
+    rows.push([e.name, e.fin, 'Food Programme', loc, AMOUNT, zDate(e.date), TYPE_LABEL[e.type]||e.type, e.event||'']);
+  });
+  var ws1 = XLSX.utils.aoa_to_sheet(rows);
+  ws1['!cols'] = [{wch:34},{wch:9},{wch:16},{wch:28},{wch:12},{wch:16},{wch:10},{wch:26}];
+
+  // Sheet 2: weekly summary for finance (worker by date)
+  var dates = [];
+  entries.forEach(function(e){ var d=String(e.date).slice(0,10); if(dates.indexOf(d)<0) dates.push(d); });
+  dates.sort();
+  var byWorker = {};
+  entries.forEach(function(e){
+    var k = (e.name||'').toLowerCase() + '|' + e.fin;
+    if(!byWorker[k]) byWorker[k] = {name:e.name, fin:e.fin, d:{}};
+    var d = String(e.date).slice(0,10);
+    byWorker[k].d[d] = (byWorker[k].d[d]||0) + 1;
+  });
+  var keys = Object.keys(byWorker).sort();
+  var head = ['Worker name','FIN'].concat(dates.map(zDate)).concat(['Total meals','Amount ($)']);
+  var rows2 = [head];
+  keys.forEach(function(k){
+    var w = byWorker[k], tot = 0;
+    var line = [w.name, w.fin];
+    dates.forEach(function(d){ var n=w.d[d]||0; tot+=n; line.push(n||''); });
+    line.push(tot, tot*AMOUNT);
+    rows2.push(line);
+  });
+  var totLine = ['TOTAL',''];
+  dates.forEach(function(d){ var n=0; keys.forEach(function(k){ n+=byWorker[k].d[d]||0; }); totLine.push(n); });
+  totLine.push(entries.length, entries.length*AMOUNT);
+  rows2.push(totLine);
+  var ws2 = XLSX.utils.aoa_to_sheet(rows2);
+  ws2['!cols'] = [{wch:34},{wch:8}].concat(dates.map(function(){ return {wch:11}; })).concat([{wch:12},{wch:11}]);
+
+  var wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws1, 'Zoho import');
+  XLSX.utils.book_append_sheet(wb, ws2, 'Weekly summary');
+  XLSX.writeFile(wb, 'Food_Report_' + repStartCache + '_to_' + repEndCache + '.xlsx');
 }
 
 function repPrint(){
